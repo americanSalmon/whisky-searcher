@@ -234,3 +234,15 @@ async def analyze_whisky(file: UploadFile = File(...)):
         "detected_price": price_info,
         "message": "DB에서 일치하는 위스키를 찾지 못했습니다.",
     }
+
+
+
+import time
+
+@app.get("/stress")
+def stress_cpu(seconds: int = 3):
+    end_time = time.time() + seconds
+    x = 0
+    while time.time() < end_time:
+        x += 1
+    return {"status": "done", "iterations": x}
