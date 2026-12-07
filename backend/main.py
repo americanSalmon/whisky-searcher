@@ -49,10 +49,9 @@ STOPWORDS = {
     "est", "distinct", "cart", "in", "of", "at", "to"
 }
 
-
 def convert_to_krw(ocr_text: str):
-    # 앞 기호($85, ¥7,680, ¥7.680) 또는 뒤 단위(7,000円) 탐색
-    match = re.search(r"([$¥￥€£])\s*([0-9,\.]+)|([0-9,\.]+)\s*(円)", ocr_text)
+    # 앞 기호($85, ¥7,680, ¥ 12, 800) 또는 뒤 단위(7,000円) 탐색 (천 단위 뒤 공백 허용)
+    match = re.search(r"([$¥￥€£])\s*([0-9][0-9,\.\s]*[0-9]|[0-9])|([0-9][0-9,\.\s]*[0-9]|[0-9])\s*(円)", ocr_text)
     if not match:
         return None
 
@@ -62,12 +61,14 @@ def convert_to_krw(ocr_text: str):
         raw_num, symbol = match.group(3), match.group(4)
 
     currency = CURRENCY_MAP.get(symbol, "USD")
+    compact = re.sub(r"\s+", "", raw_num)  # 숫자 내부 공백 제거 ("12, 800" -> "12,800")
 
-    # 엔화(JPY)는 소수점이 없으므로 '7.680'처럼 3자리 앞의 점은 천 단위 쉼표로 보정
     if currency == "JPY":
-        cleaned = re.sub(r"[\.,](?=\d{3}\b)", "", raw_num).replace(",", "")
+        # 엔화는 소수점이 없으므로 쉼표·점 모두 제거
+        cleaned = compact.replace(",", "").replace(".", "")
     else:
-        cleaned = raw_num.replace(",", "")
+        # 3자리 앞의 쉼표/점(천 단위 구분자) 제거 후, 끝에 남은 쉼표(유럽식 소수점)는 점으로 변환
+        cleaned = re.sub(r"[\.,](?=\d{3}(?:\D|$))", "", compact).replace(",", ".")
 
     try:
         amount = float(cleaned)
@@ -87,7 +88,6 @@ def convert_to_krw(ocr_text: str):
         "currency": currency,
         "krw": krw_price,
     }
-
 
 def translate_to_ko(text: str) -> str:
     try:
