@@ -60,6 +60,13 @@ STOPWORDS = {
 def convert_to_krw(ocr_text: str):
     match = re.search(r"([$¥￥€£])\s*([0-9][0-9,\.\s]*[0-9]|[0-9])|([0-9][0-9,\.\s]*[0-9]|[0-9])\s*(円)", ocr_text)
     if not match:
+        # 외화 기호가 없으면 한국 마트/편의점 원화 가격표(예: 29,980 또는 29,980원) 탐색
+        krw_match = re.search(r"(?<!\d)([1-9][0-9]{0,2}(?:,[0-9]{3})+)(?:\s*원)?(?!\d)", ocr_text)
+        if krw_match:
+            raw_krw = krw_match.group(1)
+            val = int(raw_krw.replace(",", ""))
+            if 5000 <= val <= 50000000:
+                return {"original": f"{val:,}원", "currency": "KRW", "krw": val}
         return None
 
     if match.group(1):
@@ -95,6 +102,26 @@ def convert_to_krw(ocr_text: str):
     }
 
 
+def translate_ko_to_en(text: str) -> str:
+    try:
+        url = os.getenv("TRANSLATOR_ENDPOINT").rstrip("/") + "/translate"
+        headers = {
+            "Ocp-Apim-Subscription-Key": os.getenv("TRANSLATOR_KEY"),
+            "Ocp-Apim-Subscription-Region": os.getenv("TRANSLATOR_REGION"),
+            "Content-Type": "application/json",
+        }
+        res = requests.post(
+            url,
+            params={"api-version": "3.0", "from": "ko", "to": "en"},
+            headers=headers,
+            json=[{"text": text}],
+            timeout=5,
+        ).json()
+        return res[0]["translations"][0]["text"]
+    except Exception:
+        return ""
+
+
 def translate_to_ko(text: str) -> str:
     try:
         url = os.getenv("TRANSLATOR_ENDPOINT").rstrip("/") + "/translate"
@@ -113,19 +140,6 @@ def translate_to_ko(text: str) -> str:
         return res[0]["translations"][0]["text"]
     except Exception:
         return text
-
-
-def enhance_image_for_ocr(image_bytes: bytes) -> bytes:
-    """Pillow로 EXIF 회전 보정 + 흑백 변환 + 대비/선명도 강화하여 흐린 라벨 OCR 개선"""
-    img = Image.open(io.BytesIO(image_bytes))
-    img = ImageOps.exif_transpose(img)
-    gray = ImageOps.grayscale(img)
-    gray = ImageOps.autocontrast(gray, cutoff=1)
-    gray = ImageEnhance.Contrast(gray).enhance(1.35)
-    gray = ImageEnhance.Sharpness(gray).enhance(1.5)
-    buf = io.BytesIO()
-    gray.save(buf, format="JPEG", quality=90)
-    return buf.getvalue()
 
 
 def run_vision_ocr(image_bytes: bytes) -> tuple[list[str], list[tuple[str, float]]]:
@@ -175,11 +189,22 @@ def extract_age_numbers(text: str) -> set[str]:
 
 
 def search_whisky_candidates(weighted_lines: list[tuple[str, float]], top_k: int = 3) -> list[dict]:
-    """상위 top_k개의 가장 유사한 위스키 후보 리스트 반환"""
     if not weighted_lines:
         return []
 
-    sorted_lines = sorted(weighted_lines, key=lambda x: x[1], reverse=True)
+    # 한국어 텍스트가 포함된 줄은 영어로 번역해 가중치 리스트에 추가
+    expanded_lines = list(weighted_lines)
+    ko_lines = [(txt, h) for txt, h in weighted_lines if re.search(r"[가-힣]", txt)]
+    if ko_lines:
+        ko_joined = "\n".join(txt for txt, _ in ko_lines[:6])
+        en_translated = translate_ko_to_en(ko_joined)
+        if en_translated:
+            max_ko_h = max(h for _, h in ko_lines)
+            for t_line in en_translated.splitlines():
+                if t_line.strip():
+                    expanded_lines.append((t_line.strip(), max_ko_h))
+
+    sorted_lines = sorted(expanded_lines, key=lambda x: x[1], reverse=True)
     max_height = sorted_lines[0][1] if sorted_lines[0][1] > 0 else 1.0
 
     token_weights: dict[str, float] = {}
@@ -226,8 +251,8 @@ def search_whisky_candidates(weighted_lines: list[tuple[str, float]], top_k: int
                 whisky_container.query_items(
                     query=fuzzy_query,
                     parameters=[
-                        {"name": "@prefix", "value": token[:4]},
-                        {"name": "@suffix", "value": token[-4:]},
+                        {"name": "@prefix", "value": token[:3]},
+                        {"name": "@suffix", "value": token[-3:]},
                     ],
                     enable_cross_partition_query=True,
                 )
@@ -265,9 +290,20 @@ def search_whisky_candidates(weighted_lines: list[tuple[str, float]], top_k: int
                 length_bonus = 2.0 if len(nw) >= 7 else 1.2
                 score += best_word_sim * length_bonus * best_word_weight
 
+        # 2단어 붙여서 복합어(예: DOUBLE WOOD -> doublewood) 매칭 보정
+        joined_pairs = set()
+        tok_list = list(token_weights.keys())
+        for idx in range(len(tok_list) - 1):
+            joined_pairs.add(tok_list[idx] + tok_list[idx + 1])
+        for nw in name_words:
+            if len(nw) >= 7 and any(difflib.SequenceMatcher(None, nw, jp).ratio() >= 0.85 for jp in joined_pairs):
+                score += 3.5
+
         if name_words:
             coverage = matched_name_words / len(name_words)
             score += coverage * 3.0
+            if len(name_words) == 1:
+                score -= 2.0
 
         for ocr_tok, w_weight in token_weights.items():
             for kw in db_keywords:
@@ -281,9 +317,11 @@ def search_whisky_candidates(weighted_lines: list[tuple[str, float]], top_k: int
         if db_nums:
             matched_nums = db_nums & ocr_nums
             if matched_nums:
-                score += 4.0 * len(matched_nums)
+                score += 6.0 * len(matched_nums)
             elif ocr_nums:
-                score -= 1.5
+                score -= 3.0
+        elif ocr_nums:
+            score -= 2.5
 
         if score >= 1.8:
             scored_items.append((score, item))
@@ -303,29 +341,15 @@ async def analyze_whisky(file: UploadFile = File(...)):
     if not image_bytes:
         raise HTTPException(status_code=400, detail="빈 파일입니다.")
 
-    # 1. 원본 이미지 Blob Storage 업로드
+    # 1. 이미지 Blob Storage 업로드
     ext = os.path.splitext(file.filename)[1] or ".jpg"
     blob_name = f"{uuid.uuid4()}{ext}"
     blob_client = blob_container.get_blob_client(blob_name)
     blob_client.upload_blob(image_bytes, overwrite=True)
 
-    # 2. 1차 OCR (원본) 및 매칭 시도
+    # 2. Azure AI Vision OCR 및 상위 3개 후보 매칭
     lines, weighted_lines = run_vision_ocr(image_bytes)
     top_matches = search_whisky_candidates(weighted_lines, top_k=3)
-
-    # 3. 1차 매칭 실패 시 Pillow 흑백·대비(Contrast) 보정 후 2차 OCR 재시도
-    if not top_matches:
-        try:
-            enhanced_bytes = enhance_image_for_ocr(image_bytes)
-            enh_lines, enh_weighted = run_vision_ocr(enhanced_bytes)
-            enh_matches = search_whisky_candidates(enh_weighted, top_k=3)
-            if enh_matches:
-                lines = enh_lines
-                top_matches = enh_matches
-            elif len(" ".join(enh_lines)) > len(" ".join(lines)):
-                lines = enh_lines
-        except Exception:
-            pass
 
     full_text = "\n".join(lines)
     price_info = convert_to_krw(full_text)
