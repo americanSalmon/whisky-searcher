@@ -6,11 +6,9 @@
     <title>위스키 서처 | Whisky Searcher</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-    <!-- 이미지 자르기(Cropper.js) CSS & JS -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.6.2/cropper.min.css" />
     <script src="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.6.2/cropper.min.js"></script>
     <style>
-        /* Cropper 컨테이너가 모바일 화면을 넘치지 않도록 제한 */
         .crop-container {
             width: 100%;
             max-height: 360px;
@@ -37,7 +35,7 @@
         <label for="fileInput" class="cursor-pointer bg-stone-900 border-2 border-dashed border-amber-500/50 hover:border-amber-400 rounded-2xl p-6 text-center transition">
             <div class="text-3xl mb-2">📷</div>
             <p class="text-sm font-semibold text-amber-300">위스키 라벨 / 가격표 촬영 또는 선택</p>
-            <p class="text-xs text-stone-400 mt-1">해외 통화($, ¥, €, £)와 제품명을 자동 인식합니다</p>
+            <p class="text-xs text-stone-400 mt-1">해외 통화($, ¥, NT$, €, £)와 제품명을 자동 인식합니다</p>
             <input id="fileInput" type="file" accept="image/*" class="hidden" />
         </label>
 
@@ -54,7 +52,7 @@
                 <img id="previewImg" alt="미리보기" />
             </div>
 
-            <!-- 전송 해상도(최대 변 길이) 사용자 선택 -->
+            <!-- 전송 해상도 사용자 선택 -->
             <div class="flex items-center justify-between bg-stone-950 px-3 py-2 rounded-xl border border-stone-800">
                 <span class="text-[11px] text-stone-400">전송 해상도</span>
                 <div class="flex gap-1.5" id="sizeOptionGroup">
@@ -90,16 +88,44 @@
             </div>
 
             <!-- 가격 비교 박스 -->
-            <div class="grid grid-cols-2 gap-3 bg-stone-950 p-3.5 rounded-xl border border-stone-800">
-                <div>
-                    <p class="text-[11px] text-stone-400">현지 가격 (환산)</p>
-                    <p id="localPrice" class="text-base font-bold text-emerald-400 mt-0.5">-</p>
-                    <p id="origPrice" class="text-[11px] text-stone-500"></p>
+            <div class="bg-stone-950 p-3.5 rounded-xl border border-stone-800 flex flex-col gap-3">
+                <div class="grid grid-cols-2 gap-3">
+                    <div>
+                        <p class="text-[11px] text-stone-400">현지 가격 (환산)</p>
+                        <p id="localPrice" class="text-base font-bold text-emerald-400 mt-0.5">-</p>
+                        <p id="origPrice" class="text-[11px] text-stone-500"></p>
+                    </div>
+                    <div>
+                        <p class="text-[11px] text-stone-400">국내 평균가</p>
+                        <p id="krPrice" class="text-base font-bold text-stone-200 mt-0.5">-</p>
+                        <p id="diffBadge" class="text-[11px] font-semibold mt-0.5"></p>
+                    </div>
                 </div>
-                <div>
-                    <p class="text-[11px] text-stone-400">국내 평균가</p>
-                    <p id="krPrice" class="text-base font-bold text-stone-200 mt-0.5">-</p>
-                    <p id="diffBadge" class="text-[11px] font-semibold mt-0.5"></p>
+
+                <!-- 손글씨/오인식 대비 가격 직접 수정 바 -->
+                <div class="border-t border-stone-800 pt-2.5">
+                    <p class="text-[11px] text-stone-400 mb-1.5">✏️ 가격이 잘못 인식되었나요? 직접 수정</p>
+                    <div class="flex gap-1.5">
+                        <select id="manualCurrency" class="bg-stone-900 border border-stone-700 rounded-lg px-2 py-1.5 text-xs text-stone-200 focus:outline-none focus:border-amber-500">
+                            <option value="JPY">JPY (¥)</option>
+                            <option value="USD">USD ($)</option>
+                            <option value="TWD">TWD (NT$)</option>
+                            <option value="EUR">EUR (€)</option>
+                            <option value="GBP">GBP (£)</option>
+                            <option value="KRW">KRW (원)</option>
+                        </select>
+                        <input id="manualAmount"
+                               type="number"
+                               step="any"
+                               inputmode="decimal"
+                               placeholder="금액 입력 (예: 5280)"
+                               class="flex-1 min-w-0 bg-stone-900 border border-stone-700 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder-stone-500 focus:outline-none focus:border-amber-500" />
+                        <button id="applyManualPriceBtn"
+                                type="button"
+                                class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-stone-950 font-bold text-xs shrink-0 transition">
+                            재계산
+                        </button>
+                    </div>
                 </div>
             </div>
 
@@ -137,12 +163,20 @@
         const notFoundCard = document.getElementById("notFoundCard");
         const candidateBox = document.getElementById("candidateBox");
         const candidateButtons = document.getElementById("candidateButtons");
+        const manualCurrency = document.getElementById("manualCurrency");
+        const manualAmount = document.getElementById("manualAmount");
+        const applyManualPriceBtn = document.getElementById("applyManualPriceBtn");
 
         let cropper = null;
         let selectedMaxDim = 1600;
         let radarChart = null;
         let currentCandidates = [];
+        let currentWhisky = null;
         let currentDetectedPrice = null;
+        const rateCache = {};
+
+        const FALLBACK_RATES = { USD: 1450, JPY: 9.5, TWD: 44.0, EUR: 1550, GBP: 1850, KRW: 1 };
+        const CURRENCY_SYMBOLS = { USD: "$", JPY: "¥", TWD: "NT$", EUR: "€", GBP: "£", KRW: "" };
 
         // 해상도 버튼 선택 토글
         document.querySelectorAll(".size-btn").forEach((btn) => {
@@ -200,7 +234,6 @@
         }
         });
 
-        // Cropper에서 선택된 영역을 Blob(File)으로 추출
         function getCroppedFile(originalFile, maxDim) {
         return new Promise((resolve) => {
         if (!cropper) {
@@ -231,7 +264,60 @@
         });
         }
 
-        function displayWhisky(w, detectedPrice) {
+        // 실시간 환율 조회 (캐시 적용)
+        async function getExchangeRateToKrw(currency) {
+        if (currency === "KRW") return 1;
+        if (rateCache[currency]) return rateCache[currency];
+        try {
+        const res = await fetch(`https://open.er-api.com/v6/latest/${currency}`);
+        const data = await res.json();
+        const rate = data.rates && data.rates.KRW ? data.rates.KRW : FALLBACK_RATES[currency];
+        rateCache[currency] = rate;
+        return rate;
+        } catch {
+        return FALLBACK_RATES[currency] || 1450;
+        }
+        }
+
+        // 가격 직접 수정 적용
+        async function applyManualPrice() {
+        const val = parseFloat(manualAmount.value);
+        if (isNaN(val) || val <= 0 || !currentWhisky) return;
+
+        const cur = manualCurrency.value;
+        applyManualPriceBtn.disabled = true;
+        applyManualPriceBtn.textContent = "...";
+
+        try {
+        const rate = await getExchangeRateToKrw(cur);
+        const krw = cur === "KRW" ? Math.round(val) : Math.round((val * rate) / 100) * 100;
+        const sym = CURRENCY_SYMBOLS[cur] ?? "";
+        const formattedOrig =
+        cur === "KRW"
+        ? `${Math.round(val).toLocaleString()}원`
+        : cur === "JPY" || cur === "TWD"
+        ? `${sym}${Math.round(val).toLocaleString()}`
+        : `${sym}${val}`;
+
+        currentDetectedPrice = {
+        original: formattedOrig,
+        currency: cur,
+        krw: krw,
+        };
+        displayWhisky(currentWhisky, currentDetectedPrice, false);
+        } finally {
+        applyManualPriceBtn.disabled = false;
+        applyManualPriceBtn.textContent = "재계산";
+        }
+        }
+
+        applyManualPriceBtn.addEventListener("click", applyManualPrice);
+        manualAmount.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") applyManualPrice();
+        });
+
+        function displayWhisky(w, detectedPrice, syncInput = true) {
+        currentWhisky = w;
         document.getElementById("categoryBadge").textContent = `${w.category_ko} (${w.category})`;
         document.getElementById("whiskyName").textContent = w.name_en;
         document.getElementById("ratingText").textContent = `★ 평점 ${w.rating} / 100`;
@@ -249,10 +335,21 @@
         diffEl.textContent = `국내보다 약 ${Math.abs(diff).toLocaleString()}원 비쌈`;
         diffEl.className = "text-[11px] font-semibold mt-0.5 text-rose-400";
         }
+
+        if (syncInput) {
+        if (CURRENCY_SYMBOLS.hasOwnProperty(detectedPrice.currency)) {
+        manualCurrency.value = detectedPrice.currency;
+        }
+        const numericStr = String(detectedPrice.original).replace(/[^0-9.]/g, "");
+        manualAmount.value = numericStr || "";
+        }
         } else {
         document.getElementById("localPrice").textContent = "가격 미인식";
         document.getElementById("origPrice").textContent = "";
         document.getElementById("diffBadge").textContent = "";
+        if (syncInput) {
+        manualAmount.value = "";
+        }
         }
 
         renderChart(w.tasting);
@@ -275,7 +372,7 @@
         ? "text-[11px] px-2.5 py-1 rounded-lg bg-amber-500 text-stone-950 font-bold transition"
         : "text-[11px] px-2.5 py-1 rounded-lg bg-stone-800 hover:bg-stone-700 text-stone-200 transition";
         btn.addEventListener("click", () => {
-        displayWhisky(cand, currentDetectedPrice);
+        displayWhisky(cand, currentDetectedPrice, false);
         renderCandidateButtons(candidates, idx);
         });
         candidateButtons.appendChild(btn);
@@ -304,7 +401,7 @@
         currentDetectedPrice = data.detected_price;
         document.getElementById("ocrText").textContent = data.ocr_text;
 
-        displayWhisky(currentCandidates[0], currentDetectedPrice);
+        displayWhisky(currentCandidates[0], currentDetectedPrice, true);
         renderCandidateButtons(currentCandidates, 0);
         resultCard.classList.remove("hidden");
         } else {
