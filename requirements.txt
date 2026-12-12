@@ -1,8 +1,0 @@
-fastapi
-uvicorn
-python-multipart
-python-dotenv
-requests
-azure-storage-blob
-azure-cosmos
-azure-ai-vision-imageanalysis
