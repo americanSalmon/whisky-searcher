@@ -6,6 +6,24 @@
     <title>위스키 서처 | Whisky Searcher</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <!-- 이미지 자르기(Cropper.js) CSS & JS -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.6.2/cropper.min.css" />
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.6.2/cropper.min.js"></script>
+    <style>
+        /* Cropper 컨테이너가 모바일 화면을 넘치지 않도록 제한 */
+        .crop-container {
+            width: 100%;
+            max-height: 360px;
+            background-color: #1c1917;
+            border-radius: 0.75rem;
+            overflow: hidden;
+        }
+
+            .crop-container img {
+                display: block;
+                max-width: 100%;
+            }
+    </style>
 </head>
 <body class="bg-stone-950 text-stone-100 min-h-screen flex justify-center">
     <div class="w-full max-w-md px-4 py-6 flex flex-col gap-5">
@@ -23,23 +41,43 @@
             <input id="fileInput" type="file" accept="image/*" class="hidden" />
         </label>
 
-        <!-- 미리보기 & 분석 버튼 -->
-        <div id="previewBox" class="hidden flex flex-col gap-3">
-            <img id="previewImg" class="w-full max-h-64 object-contain rounded-xl bg-stone-900 border border-stone-800" />
+        <!-- 이미지 영역 자르기(Crop) & 크기 조절 패널 -->
+        <div id="previewBox" class="hidden flex flex-col gap-3 bg-stone-900 border border-stone-800 rounded-2xl p-4">
+            <div class="flex items-center justify-between">
+                <p class="text-xs font-semibold text-amber-300">✂️ 인식할 라벨·가격표 영역 지정</p>
+                <button id="resetCropBtn" type="button" class="text-[11px] px-2 py-0.5 rounded bg-stone-800 hover:bg-stone-700 text-stone-300">
+                    전체 영역 초기화
+                </button>
+            </div>
+
+            <div class="crop-container border border-stone-800">
+                <img id="previewImg" alt="미리보기" />
+            </div>
+
+            <!-- 전송 해상도(최대 변 길이) 사용자 선택 -->
+            <div class="flex items-center justify-between bg-stone-950 px-3 py-2 rounded-xl border border-stone-800">
+                <span class="text-[11px] text-stone-400">전송 해상도</span>
+                <div class="flex gap-1.5" id="sizeOptionGroup">
+                    <button type="button" data-maxdim="1024" class="size-btn text-[11px] px-2.5 py-1 rounded-lg bg-stone-800 text-stone-300">표준 (1024px)</button>
+                    <button type="button" data-maxdim="1600" class="size-btn text-[11px] px-2.5 py-1 rounded-lg bg-amber-500 text-stone-950 font-bold">고화질 (1600px)</button>
+                    <button type="button" data-maxdim="0" class="size-btn text-[11px] px-2.5 py-1 rounded-lg bg-stone-800 text-stone-300">원본 크기</button>
+                </div>
+            </div>
+
             <button id="analyzeBtn" class="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-stone-950 font-bold text-sm transition">
-                위스키 분석 시작
+                선택 영역으로 위스키 분석 시작
             </button>
         </div>
 
         <!-- 로딩 표시 -->
         <div id="loading" class="hidden text-center py-6">
             <div class="inline-block w-8 h-8 border-4 border-amber-400 border-t-transparent rounded-full animate-spin"></div>
-            <p class="text-xs text-stone-400 mt-2">이미지 최적화 &amp; Azure AI Vision OCR 분석 중...</p>
+            <p class="text-xs text-stone-400 mt-2">선택 영역 크롭 &amp; Azure AI Vision OCR 분석 중...</p>
         </div>
 
         <!-- 결과 카드 -->
         <div id="resultCard" class="hidden bg-stone-900 border border-stone-800 rounded-2xl p-5 flex flex-col gap-4 shadow-xl">
-            <!-- 상위 후보 선택 영역 (후보가 2개 이상일 때 표시) -->
+            <!-- 상위 후보 선택 영역 -->
             <div id="candidateBox" class="hidden bg-stone-950 p-3 rounded-xl border border-stone-800">
                 <p class="text-[11px] text-amber-300/90 font-semibold mb-2">혹시 다른 제품인가요? (유사 후보 선택)</p>
                 <div id="candidateButtons" class="flex flex-wrap gap-1.5"></div>
@@ -92,6 +130,7 @@
         const fileInput = document.getElementById("fileInput");
         const previewBox = document.getElementById("previewBox");
         const previewImg = document.getElementById("previewImg");
+        const resetCropBtn = document.getElementById("resetCropBtn");
         const analyzeBtn = document.getElementById("analyzeBtn");
         const loading = document.getElementById("loading");
         const resultCard = document.getElementById("resultCard");
@@ -99,52 +138,96 @@
         const candidateBox = document.getElementById("candidateBox");
         const candidateButtons = document.getElementById("candidateButtons");
 
+        let cropper = null;
+        let selectedMaxDim = 1600;
         let radarChart = null;
         let currentCandidates = [];
         let currentDetectedPrice = null;
 
-        // 브라우저 Canvas 기반 이미지 리사이징 & 압축 (최대 1600px, JPEG 0.85)
-        function resizeImageFile(file, maxDim = 1600, quality = 0.85) {
+        // 해상도 버튼 선택 토글
+        document.querySelectorAll(".size-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+        selectedMaxDim = Number(btn.dataset.maxdim);
+        document.querySelectorAll(".size-btn").forEach((b) => {
+        b.className = "size-btn text-[11px] px-2.5 py-1 rounded-lg bg-stone-800 text-stone-300";
+        });
+        btn.className = "size-btn text-[11px] px-2.5 py-1 rounded-lg bg-amber-500 text-stone-950 font-bold";
+        });
+        });
+
+        // 파일 선택 시 Cropper 초기화
+        fileInput.addEventListener("change", (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+
+        if (cropper) {
+        cropper.destroy();
+        cropper = null;
+        }
+
+        previewImg.src = URL.createObjectURL(file);
+        previewBox.classList.remove("hidden");
+        resultCard.classList.add("hidden");
+        notFoundCard.classList.add("hidden");
+
+        previewImg.onload = () => {
+        cropper = new Cropper(previewImg, {
+        viewMode: 1,
+        dragMode: "move",
+        autoCropArea: 0.9,
+        responsive: true,
+        background: false,
+        guides: true,
+        center: true,
+        highlight: false,
+        cropBoxMovable: true,
+        cropBoxResizable: true,
+        toggleDragModeOnDblclick: false,
+        });
+        };
+        });
+
+        // 전체 영역 초기화 버튼
+        resetCropBtn.addEventListener("click", () => {
+        if (cropper) {
+        cropper.reset();
+        cropper.setCropBoxData({
+        left: 0,
+        top: 0,
+        width: cropper.getContainerData().width,
+        height: cropper.getContainerData().height,
+        });
+        }
+        });
+
+        // Cropper에서 선택된 영역을 Blob(File)으로 추출
+        function getCroppedFile(originalFile, maxDim) {
         return new Promise((resolve) => {
-        const img = new Image();
-        const objectUrl = URL.createObjectURL(file);
-        img.onload = () => {
-        URL.revokeObjectURL(objectUrl);
-        let { width, height } = img;
-        if (width <= maxDim && height <= maxDim && file.size <= 1.5 * 1024 * 1024) {
-        resolve(file);
+        if (!cropper) {
+        resolve(originalFile);
         return;
         }
-        if (width > height && width > maxDim) {
-        height = Math.round((height * maxDim) / width);
-        width = maxDim;
-        } else if (height >= width && height > maxDim) {
-        width = Math.round((width * maxDim) / height);
-        height = maxDim;
+        const options = maxDim > 0
+        ? { maxWidth: maxDim, maxHeight: maxDim, imageSmoothingEnabled: true, imageSmoothingQuality: "high" }
+        : { imageSmoothingEnabled: true, imageSmoothingQuality: "high" };
+
+        const canvas = cropper.getCroppedCanvas(options);
+        if (!canvas) {
+        resolve(originalFile);
+        return;
         }
-        const canvas = document.createElement("canvas");
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext("2d");
-        ctx.drawImage(img, 0, 0, width, height);
         canvas.toBlob(
         (blob) => {
         if (!blob) {
-        resolve(file);
+        resolve(originalFile);
         return;
         }
-        const baseName = file.name.replace(/\.[^/.]+$/, "");
-        resolve(new File([blob], `${baseName}.jpg`, { type: "image/jpeg" }));
+        const baseName = originalFile.name.replace(/\.[^/.]+$/, "");
+        resolve(new File([blob], `${baseName}_cropped.jpg`, { type: "image/jpeg" }));
         },
         "image/jpeg",
-        quality
+        0.88
         );
-        };
-        img.onerror = () => {
-        URL.revokeObjectURL(objectUrl);
-        resolve(file);
-        };
-        img.src = objectUrl;
         });
         }
 
@@ -199,15 +282,6 @@
         });
         }
 
-        fileInput.addEventListener("change", (e) => {
-        const file = e.target.files[0];
-        if (!file) return;
-        previewImg.src = URL.createObjectURL(file);
-        previewBox.classList.remove("hidden");
-        resultCard.classList.add("hidden");
-        notFoundCard.classList.add("hidden");
-        });
-
         analyzeBtn.addEventListener("click", async () => {
         const rawFile = fileInput.files[0];
         if (!rawFile) return;
@@ -218,9 +292,9 @@
         analyzeBtn.disabled = true;
 
         try {
-        const optimizedFile = await resizeImageFile(rawFile, 1600, 0.85);
+        const croppedFile = await getCroppedFile(rawFile, selectedMaxDim);
         const formData = new FormData();
-        formData.append("file", optimizedFile);
+        formData.append("file", croppedFile);
 
         const res = await fetch(`${API_BASE_URL}/analyze`, { method: "POST", body: formData });
         const data = await res.json();
