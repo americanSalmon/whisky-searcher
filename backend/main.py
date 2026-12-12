@@ -76,69 +76,92 @@ CURRENCY_MAP = {
     "£": "GBP",
 }
 
+def detect_currency_from_language(ocr_text: str) -> tuple[str, str]:
+    """OCR 텍스트의 문자 체계(한글/일본어 가나/번체 한자)를 분석해 기본 통화를 추론"""
+    if re.search(r"[가-힣]", ocr_text):
+        return "KRW", ""
+    if re.search(r"[ぁ-んァ-ヶ]", ocr_text):
+        return "JPY", "¥"
+    if re.search(r"[一-龥]", ocr_text):
+        return "TWD", "NT$"
+    return "USD", "$"
 
-def convert_to_krw(ocr_text: str):
-    # NT$ / NT $ / NTD 를 일반 $ 보다 먼저 검사 (공백/대소문자 허용)
+
+def clean_non_price_numbers(text: str) -> str:
+    """단위당 가격(100ml당 3,426원), 용량, 도수, 바코드 등 오인식 유발 숫자 제거"""
+    t = re.sub(r"\d+\s*m?l당\s*[0-9,\.]+\s*원?", " ", text, flags=re.IGNORECASE)
+    t = re.sub(r"\b(700|750|1000|500|375|350|200|50)\s*m?l\b", " ", t, flags=re.IGNORECASE)
+    t = re.sub(r"\b\d{1,2}(\.\d+)?\s*%", " ", t)
+    t = re.sub(r"\b\d{8,14}\b", " ", t)  # 바코드 번호 제거
+    return t
+
+
+def convert_to_krw(ocr_text: str, weighted_lines: list[tuple[str, float]] | None = None):
+    # 1단계: 명시적 통화 기호(NT$, NTD, $, ¥, €, £, 円, 元)가 있는 경우 최우선 처리
     match = re.search(
         r"(N\s*T\s*\$|N\s*T\s*D|[$¥￥€£])\s*([0-9][0-9,\.\s]*[0-9]|[0-9])|([0-9][0-9,\.\s]*[0-9]|[0-9])\s*(円|元)",
         ocr_text,
         flags=re.IGNORECASE,
     )
-    if not match:
-        # 1) 콤마 포함 한국 원화 가격표 (예: 29,980 또는 29,980원)
-        krw_match = re.search(r"(?<!\d)([1-9][0-9]{0,2}(?:,[0-9]{3})+)(?:\s*원)?(?!\d)", ocr_text)
-        if krw_match:
-            val = int(krw_match.group(1).replace(",", ""))
-            if 5000 <= val <= 50000000:
-                return {"original": f"{val:,}원", "currency": "KRW", "krw": val}
 
-        # 2) 대만 마트 등 번체 한자가 포함된 기호 없는 가격표 (예: 439 -> TWD)
-        if re.search(r"[一-龥]", ocr_text):
-            cleaned_ocr = re.sub(r"\b(700|750|1000|500|375|50)\s*m?l\b", " ", ocr_text, flags=re.I)
-            cleaned_ocr = re.sub(r"\b\d{2}(\.\d+)?\s*%", " ", cleaned_ocr)
-            twd_match = re.search(r"(?<!\d)([1-9][0-9]{2,4})(?!\d)", cleaned_ocr)
-            if twd_match:
-                amount = float(twd_match.group(1))
-                try:
-                    res = requests.get("https://open.er-api.com/v6/latest/TWD", timeout=5).json()
-                    rate = res["rates"]["KRW"]
-                    krw_price = int(round(amount * rate, -2))
-                except Exception:
-                    krw_price = int(round(amount * 44.0, -2))
-                return {"original": f"NT${int(amount):,}", "currency": "TWD", "krw": krw_price}
-        return None
+    if match:
+        if match.group(1):
+            raw_symbol, raw_num = match.group(1), match.group(2)
+        else:
+            raw_num, raw_symbol = match.group(3), match.group(4)
 
-    if match.group(1):
-        raw_symbol, raw_num = match.group(1), match.group(2)
+        norm_symbol = re.sub(r"\s+", "", raw_symbol).upper()
+        lang_currency, _ = detect_currency_from_language(ocr_text)
+
+        if norm_symbol in ("NT$", "NTD"):
+            currency, display_symbol = "TWD", "NT$"
+        elif norm_symbol == "元":
+            currency = "TWD" if lang_currency == "TWD" else "CNY"
+            display_symbol = "NT$" if currency == "TWD" else "元"
+        elif norm_symbol == "$" and lang_currency == "TWD":
+            currency, display_symbol = "TWD", "NT$"
+        else:
+            currency = CURRENCY_MAP.get(norm_symbol, "USD")
+            display_symbol = norm_symbol
+
+        compact = re.sub(r"\s+", "", raw_num)
+        if currency in ("JPY", "TWD"):
+            cleaned = compact.replace(",", "").replace(".", "")
+        else:
+            cleaned = re.sub(r"[\.,](?=\d{3}(?:\D|$))", "", compact).replace(",", ".")
+
+        try:
+            amount = float(cleaned)
+        except ValueError:
+            return None
+
     else:
-        raw_num, raw_symbol = match.group(3), match.group(4)
+        # 2단계: 통화 기호가 생략된 경우 -> 언어(한글/가나/번체) + 글자 크기(바운딩 박스)로 판별
+        currency, display_symbol = detect_currency_from_language(ocr_text)
+        candidates: list[tuple[float, float]] = []  # (바운딩박스_높이, 금액)
 
-    norm_symbol = re.sub(r"\s+", "", raw_symbol).upper()
+        source_lines = weighted_lines if weighted_lines else [(line, 1.0) for line in ocr_text.splitlines()]
+        for line_text, height in source_lines:
+            cleaned_line = clean_non_price_numbers(line_text)
+            for num_match in re.finditer(r"(?<!\d)([1-9][0-9]{0,2}(?:,[0-9]{3})+|[1-9][0-9]{2,6})(?:\s*원)?(?!\d)", cleaned_line):
+                val = float(num_match.group(1).replace(",", ""))
+                if currency == "KRW" and 5000 <= val <= 50000000:
+                    candidates.append((height, val))
+                elif currency == "JPY" and 500 <= val <= 1000000:
+                    candidates.append((height, val))
+                elif currency == "TWD" and 100 <= val <= 200000:
+                    candidates.append((height, val))
 
-    if norm_symbol in ("NT$", "NTD"):
-        currency = "TWD"
-        display_symbol = "NT$"
-    elif norm_symbol == "元":
-        currency = "TWD" if re.search(r"[繁體威士忌蘇格蘭特價促銷品名]", ocr_text) else "CNY"
-        display_symbol = "NT$" if currency == "TWD" else "元"
-    elif norm_symbol == "$" and re.search(r"[促銷品名產地蘇格蘭威士忌]", ocr_text):
-        # OCR이 앞의 NT를 놓치고 $ 2000만 읽었더라도 주변에 대만 번체 가격표 단어가 있으면 TWD로 보정
-        currency = "TWD"
-        display_symbol = "NT$"
-    else:
-        currency = CURRENCY_MAP.get(norm_symbol, "USD")
-        display_symbol = norm_symbol
+        if not candidates:
+            return None
 
-    compact = re.sub(r"\s+", "", raw_num)
-    if currency in ("JPY", "TWD"):
-        cleaned = compact.replace(",", "").replace(".", "")
-    else:
-        cleaned = re.sub(r"[\.,](?=\d{3}(?:\D|$))", "", compact).replace(",", ".")
+        # 글자 크기(height)가 가장 큰 숫자를 메인 판매가로 선택 (예: 23,980)
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        amount = candidates[0][1]
 
-    try:
-        amount = float(cleaned)
-    except ValueError:
-        return None
+    if currency == "KRW":
+        krw_val = int(round(amount))
+        return {"original": f"{krw_val:,}원", "currency": "KRW", "krw": krw_val}
 
     try:
         res = requests.get(f"https://open.er-api.com/v6/latest/{currency}", timeout=5).json()
@@ -149,7 +172,7 @@ def convert_to_krw(ocr_text: str):
         krw_price = int(round(amount * fallback_rates.get(currency, 1450), -2))
 
     return {
-        "original": f"{display_symbol}{int(amount):,}" if currency in ("JPY", "TWD") else f"{display_symbol}{cleaned}",
+        "original": f"{display_symbol}{int(amount):,}" if currency in ("JPY", "TWD") else f"{display_symbol}{amount}",
         "currency": currency,
         "krw": krw_price,
     }
