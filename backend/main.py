@@ -95,21 +95,33 @@ def clean_non_price_numbers(text: str) -> str:
     t = re.sub(r"\b\d{8,14}\b", " ", t)  # 바코드 번호 제거
     return t
 
-
 def convert_to_krw(ocr_text: str, weighted_lines: list[tuple[str, float]] | None = None):
-    # 1단계: 줄 단위로 검사하여 아랫줄 숫자(바코드, 세금포함가 등)가 합쳐지는 현상 차단
+    # 콤마 뒤 공백(2, 880)과 천 단위 점 오인식(2.880)까지 허용하되 줄바꿈은 차단
+    num_pat = r"(?:[0-9]{1,3}(?:[,.\s][ \t]*[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)"
     price_pattern = re.compile(
-        r"(N[ \t]*T[ \t]*\$|N[ \t]*T[ \t]*D|[$¥￥€£])[ \t]*([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)"
-        r"|([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)[ \t]*(円|元)",
+        rf"(N[ \t]*T[ \t]*\$|N[ \t]*T[ \t]*D|[$¥￥€£]|(?<![A-Za-z])Y(?=[ \t]*[0-9]))[ \t]*({num_pat})"
+        rf"|({num_pat})[ \t]*(円|元)",
         flags=re.IGNORECASE,
     )
 
+    lines = [ln.strip() for ln in ocr_text.splitlines() if ln.strip()]
     match = None
-    for line in ocr_text.splitlines():
+
+    # 1-A단계: 한 줄 안에 통화 기호 + 숫자가 같이 있는 경우
+    for line in lines:
         m = price_pattern.search(line)
         if m:
             match = m
             break
+
+    # 1-B단계: 통화 기호만 단독으로 찍히고 바로 다음 줄에 숫자가 온 경우 (예: "¥" 다음 줄 "2,880")
+    if not match:
+        for i in range(len(lines) - 1):
+            if re.fullmatch(r"(?:N\s*T\s*\$|N\s*T\s*D|[$¥￥€£])", lines[i], flags=re.IGNORECASE):
+                m = price_pattern.search(f"{lines[i]} {lines[i + 1]}")
+                if m:
+                    match = m
+                    break
 
     if match:
         if match.group(1):
@@ -122,6 +134,8 @@ def convert_to_krw(ocr_text: str, weighted_lines: list[tuple[str, float]] | None
 
         if norm_symbol in ("NT$", "NTD"):
             currency, display_symbol = "TWD", "NT$"
+        elif norm_symbol == "Y":
+            currency, display_symbol = "JPY", "¥"
         elif norm_symbol == "元":
             currency = "TWD" if lang_currency == "TWD" else "CNY"
             display_symbol = "NT$" if currency == "TWD" else "元"
@@ -143,15 +157,18 @@ def convert_to_krw(ocr_text: str, weighted_lines: list[tuple[str, float]] | None
             return None
 
     else:
-        # 2단계: 통화 기호가 생략된 경우 -> 언어(한글/가나/번체) + 글자 크기(바운딩 박스)로 판별
+        # 2단계: 통화 기호가 아예 없는 경우 -> 언어 + 글자 크기(바운딩 박스)로 판별
         currency, display_symbol = detect_currency_from_language(ocr_text)
-        candidates: list[tuple[float, float]] = []  # (바운딩박스_높이, 금액)
+        candidates: list[tuple[float, float]] = []
 
-        source_lines = weighted_lines if weighted_lines else [(line, 1.0) for line in ocr_text.splitlines()]
+        source_lines = weighted_lines if weighted_lines else [(line, 1.0) for line in lines]
         for line_text, height in source_lines:
             cleaned_line = clean_non_price_numbers(line_text)
-            for num_match in re.finditer(r"(?<!\d)([1-9][0-9]{0,2}(?:,[0-9]{3})+|[1-9][0-9]{2,6})(?:\s*원)?(?!\d)", cleaned_line):
-                val = float(num_match.group(1).replace(",", ""))
+            for num_match in re.finditer(
+                r"(?<!\d)([1-9][0-9]{0,2}(?:[,.][ \t]*[0-9]{3})+|[1-9][0-9]{2,6})(?:\s*원)?(?!\d)",
+                cleaned_line,
+            ):
+                val = float(re.sub(r"[,.\s]", "", num_match.group(1)))
                 if currency == "KRW" and 5000 <= val <= 50000000:
                     candidates.append((height, val))
                 elif currency == "JPY" and 500 <= val <= 1000000:
@@ -162,9 +179,26 @@ def convert_to_krw(ocr_text: str, weighted_lines: list[tuple[str, float]] | None
         if not candidates:
             return None
 
-        # 글자 크기(height)가 가장 큰 숫자를 메인 판매가로 선택 (예: 23,980)
         candidates.sort(key=lambda x: x[0], reverse=True)
-        amount = candidates
+        amount = candidates[0][1]
+
+    if currency == "KRW":
+        krw_val = int(round(amount))
+        return {"original": f"{krw_val:,}원", "currency": "KRW", "krw": krw_val}
+
+    try:
+        res = requests.get(f"https://open.er-api.com/v6/latest/{currency}", timeout=5).json()
+        rate = res["rates"]["KRW"]
+        krw_price = int(round(amount * rate, -2))
+    except Exception:
+        fallback_rates = {"USD": 1450, "JPY": 9.5, "EUR": 1550, "GBP": 1850, "TWD": 44.0, "CNY": 200.0}
+        krw_price = int(round(amount * fallback_rates.get(currency, 1450), -2))
+
+    return {
+        "original": f"{display_symbol}{int(amount):,}" if currency in ("JPY", "TWD") else f"{display_symbol}{amount}",
+        "currency": currency,
+        "krw": krw_price,
+    }
 
 def translate_ko_to_en(text: str) -> str:
     try:
