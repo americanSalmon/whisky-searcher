@@ -6,3 +6,4 @@ requests
 azure-storage-blob
 azure-cosmos
 azure-ai-vision-imageanalysis
+Pillow
