@@ -1,11 +1,9 @@
-import io
 import os
 import re
 import uuid
 import time
 import difflib
 import requests
-from PIL import Image, ImageOps, ImageEnhance
 from dotenv import load_dotenv
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
