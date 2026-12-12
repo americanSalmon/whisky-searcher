@@ -97,12 +97,19 @@ def clean_non_price_numbers(text: str) -> str:
 
 
 def convert_to_krw(ocr_text: str, weighted_lines: list[tuple[str, float]] | None = None):
-    # 1단계: 명시적 통화 기호(NT$, NTD, $, ¥, €, £, 円, 元)가 있는 경우 최우선 처리
-    match = re.search(
-        r"(N\s*T\s*\$|N\s*T\s*D|[$¥￥€£])\s*([0-9][0-9,\.\s]*[0-9]|[0-9])|([0-9][0-9,\.\s]*[0-9]|[0-9])\s*(円|元)",
-        ocr_text,
+    # 1단계: 줄 단위로 검사하여 아랫줄 숫자(바코드, 세금포함가 등)가 합쳐지는 현상 차단
+    price_pattern = re.compile(
+        r"(N[ \t]*T[ \t]*\$|N[ \t]*T[ \t]*D|[$¥￥€£])[ \t]*([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)"
+        r"|([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)[ \t]*(円|元)",
         flags=re.IGNORECASE,
     )
+
+    match = None
+    for line in ocr_text.splitlines():
+        m = price_pattern.search(line)
+        if m:
+            match = m
+            break
 
     if match:
         if match.group(1):
@@ -157,25 +164,7 @@ def convert_to_krw(ocr_text: str, weighted_lines: list[tuple[str, float]] | None
 
         # 글자 크기(height)가 가장 큰 숫자를 메인 판매가로 선택 (예: 23,980)
         candidates.sort(key=lambda x: x[0], reverse=True)
-        amount = candidates[0][1]
-
-    if currency == "KRW":
-        krw_val = int(round(amount))
-        return {"original": f"{krw_val:,}원", "currency": "KRW", "krw": krw_val}
-
-    try:
-        res = requests.get(f"https://open.er-api.com/v6/latest/{currency}", timeout=5).json()
-        rate = res["rates"]["KRW"]
-        krw_price = int(round(amount * rate, -2))
-    except Exception:
-        fallback_rates = {"USD": 1450, "JPY": 9.5, "EUR": 1550, "GBP": 1850, "TWD": 44.0, "CNY": 200.0}
-        krw_price = int(round(amount * fallback_rates.get(currency, 1450), -2))
-
-    return {
-        "original": f"{display_symbol}{int(amount):,}" if currency in ("JPY", "TWD") else f"{display_symbol}{amount}",
-        "currency": currency,
-        "krw": krw_price,
-    }
+        amount = candidates
 
 def translate_ko_to_en(text: str) -> str:
     try:
