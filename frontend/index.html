@@ -32,12 +32,24 @@
         </header>
 
         <!-- 업로드 영역 -->
-        <label for="fileInput" class="cursor-pointer bg-stone-900 border-2 border-dashed border-amber-500/50 hover:border-amber-400 rounded-2xl p-6 text-center transition">
+        <div id="uploadBox" class="cursor-pointer bg-stone-900 border-2 border-dashed border-amber-500/50 hover:border-amber-400 rounded-2xl p-6 text-center transition">
             <div class="text-3xl mb-2">📷</div>
             <p class="text-sm font-semibold text-amber-300">위스키 라벨 / 가격표 촬영 또는 선택</p>
             <p class="text-xs text-stone-400 mt-1">해외 통화($, ¥, NT$, €, £)와 제품명을 자동 인식합니다</p>
+
+            <!-- 모바일 전용: 박스 터치 시 나타나는 카메라 / 갤러리 선택 버튼 -->
+            <div id="mobileChoice" class="hidden gap-2.5 justify-center mt-4">
+                <button id="btnCamera" type="button" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-stone-950 font-bold text-xs transition">
+                    📸 카메라 촬영
+                </button>
+                <button id="btnGallery" type="button" class="px-4 py-2 rounded-xl bg-stone-800 hover:bg-stone-700 text-stone-200 border border-stone-700 font-bold text-xs transition">
+                    🖼️ 갤러리 선택
+                </button>
+            </div>
+
             <input id="fileInput" type="file" accept="image/*" class="hidden" />
-        </label>
+            <input id="cameraInput" type="file" accept="image/*" capture="environment" class="hidden" />
+        </div>
 
         <!-- 이미지 영역 자르기(Crop) & 크기 조절 패널 -->
         <div id="previewBox" class="hidden flex flex-col gap-3 bg-stone-900 border border-stone-800 rounded-2xl p-4">
@@ -153,7 +165,13 @@
     <script>
         const API_BASE_URL = "https://whisky-searcher-api-ch-fdaye5fsbab3d0aa.japaneast-01.azurewebsites.net";
 
+        const uploadBox = document.getElementById("uploadBox");
+        const mobileChoice = document.getElementById("mobileChoice");
+        const btnCamera = document.getElementById("btnCamera");
+        const btnGallery = document.getElementById("btnGallery");
         const fileInput = document.getElementById("fileInput");
+        const cameraInput = document.getElementById("cameraInput");
+
         const previewBox = document.getElementById("previewBox");
         const previewImg = document.getElementById("previewImg");
         const resetCropBtn = document.getElementById("resetCropBtn");
@@ -167,6 +185,7 @@
         const manualAmount = document.getElementById("manualAmount");
         const applyManualPriceBtn = document.getElementById("applyManualPriceBtn");
 
+        let selectedRawFile = null;
         let cropper = null;
         let selectedMaxDim = 1600;
         let radarChart = null;
@@ -177,6 +196,28 @@
 
         const FALLBACK_RATES = { USD: 1450, JPY: 9.5, TWD: 44.0, EUR: 1550, GBP: 1850, KRW: 1 };
         const CURRENCY_SYMBOLS = { USD: "$", JPY: "¥", TWD: "NT$", EUR: "€", GBP: "£", KRW: "" };
+
+        // PC vs 모바일 분기 처리
+        const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+
+        uploadBox.addEventListener("click", () => {
+        if (isMobile) {
+        mobileChoice.classList.remove("hidden");
+        mobileChoice.classList.add("flex");
+        } else {
+        fileInput.click();
+        }
+        });
+
+        btnCamera.addEventListener("click", (e) => {
+        e.stopPropagation();
+        cameraInput.click();
+        });
+
+        btnGallery.addEventListener("click", (e) => {
+        e.stopPropagation();
+        fileInput.click();
+        });
 
         // 해상도 버튼 선택 토글
         document.querySelectorAll(".size-btn").forEach((btn) => {
@@ -189,10 +230,15 @@
         });
         });
 
-        // 파일 선택 시 Cropper 초기화
-        fileInput.addEventListener("change", (e) => {
+        // 공통 파일 선택 핸들러 (카메라 / 갤러리 / PC 모두 여기로 들어옴)
+        function handleImageSelected(e) {
         const file = e.target.files[0];
         if (!file) return;
+
+        selectedRawFile = file;
+        e.target.value = "";
+        mobileChoice.classList.add("hidden");
+        mobileChoice.classList.remove("flex");
 
         if (cropper) {
         cropper.destroy();
@@ -219,7 +265,10 @@
         toggleDragModeOnDblclick: false,
         });
         };
-        });
+        }
+
+        fileInput.addEventListener("change", handleImageSelected);
+        cameraInput.addEventListener("change", handleImageSelected);
 
         // 전체 영역 초기화 버튼
         resetCropBtn.addEventListener("click", () => {
@@ -380,8 +429,7 @@
         }
 
         analyzeBtn.addEventListener("click", async () => {
-        const rawFile = fileInput.files[0];
-        if (!rawFile) return;
+        if (!selectedRawFile) return;
 
         loading.classList.remove("hidden");
         resultCard.classList.add("hidden");
@@ -389,7 +437,7 @@
         analyzeBtn.disabled = true;
 
         try {
-        const croppedFile = await getCroppedFile(rawFile, selectedMaxDim);
+        const croppedFile = await getCroppedFile(selectedRawFile, selectedMaxDim);
         const formData = new FormData();
         formData.append("file", croppedFile);
 
