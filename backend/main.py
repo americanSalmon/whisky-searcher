@@ -76,6 +76,14 @@ CURRENCY_MAP = {
     "£": "GBP",
 }
 
+# 상품명에 흔해서 단독으로는 위스키를 특정할 수 없는 단어
+GENERIC_NAME_WORDS = {
+    "collection", "warehouse", "release", "series", "vintage", "signature", "select",
+    "master", "house", "label", "gold", "black", "red", "blue", "green",
+    "double", "triple", "wood", "cellar", "design", "suite", "studio",
+}
+
+
 def detect_currency_from_language(ocr_text: str) -> tuple[str, str]:
     """OCR 텍스트의 문자 체계(한글/일본어 가나/번체 한자)를 분석해 기본 통화를 추론"""
     if re.search(r"[가-힣]", ocr_text):
@@ -361,8 +369,12 @@ def search_whisky_candidates(weighted_lines: list[tuple[str, float]], top_k: int
     if not candidates:
         return []
 
-    ocr_joined_norm = " ".join(normalize_text(line) for line, _ in sorted_lines)
-    ocr_nums = extract_age_numbers(ocr_joined_norm)
+    # 숫자는 원문에서 추출 (정규화 후에는 "14.6"이 "14", "6"으로 쪼개지고 %도 사라짐)
+    raw_joined = "\n".join(line for line, _ in sorted_lines).lower()
+    raw_joined = re.sub(r"\d+[.,]\d+\s*%?", " ", raw_joined)  # 버전, 소수 제거
+    raw_joined = re.sub(r"\d+\s*%", " ", raw_joined)  # 도수 제거
+    raw_joined = re.sub(r"[가-힣ぁ-んァ-ヶ一-龥]", " ", raw_joined)  # "12년" -> "12"
+    ocr_nums = extract_age_numbers(raw_joined)
 
     scored_items: list[tuple[float, dict]] = []
 
@@ -373,7 +385,7 @@ def search_whisky_candidates(weighted_lines: list[tuple[str, float]], top_k: int
 
         score = 0.0
         matched_name_words = 0
-        max_word_sim = 0.0  # [추가] 가장 높게 일치한 단어의 유사도 기록
+        name_hits: dict[str, float] = {}  # 고유 단어별 일치 유사도 (숫자, 흔한 단어 제외)
 
         for nw in name_words:
             best_word_sim = 0.0
@@ -386,7 +398,9 @@ def search_whisky_candidates(weighted_lines: list[tuple[str, float]], top_k: int
                         best_word_weight = w_weight
             if best_word_sim >= 0.78:
                 matched_name_words += 1
-                max_word_sim = max(max_word_sim, best_word_sim)  # [추가]
+                # 3글자 단어는 우연히 겹치기 쉬우므로 완전 일치만 인정
+                if nw not in GENERIC_NAME_WORDS and (len(nw) > 3 or best_word_sim == 1.0):
+                    name_hits[nw] = best_word_sim
                 length_bonus = 2.0 if len(nw) >= 7 else 1.2
                 score += best_word_sim * length_bonus * best_word_weight
 
@@ -398,7 +412,8 @@ def search_whisky_candidates(weighted_lines: list[tuple[str, float]], top_k: int
         for nw in name_words:
             if len(nw) >= 7 and any(difflib.SequenceMatcher(None, nw, jp).ratio() >= 0.85 for jp in joined_pairs):
                 matched_name_words += 1  # [추가] 복합어 매칭도 카운트
-                max_word_sim = max(max_word_sim, 0.95)
+                if nw not in GENERIC_NAME_WORDS:
+                    name_hits[nw] = max(name_hits.get(nw, 0.0), 0.95)
                 score += 3.5
 
         if name_words:
@@ -426,10 +441,14 @@ def search_whisky_candidates(weighted_lines: list[tuple[str, float]], top_k: int
         elif ocr_nums:
             score -= 2.5
 
-        # [추가] 비정상 입력(일반 텍스트/이메일 등) 차단 필터
-        if matched_name_words == 0:
-            continue
-        if len(name_words) >= 2 and matched_name_words == 1 and not matched_nums and max_word_sim < 0.92:
+        # 비정상 입력 차단: 점수와 별개로 상품명 자체의 근거가 있어야 통과
+        # (숫자 일치는 순위를 올리는 용도일 뿐, 통과 근거가 아님)
+        has_age = any(10 <= int(n) <= 60 for n in matched_nums)
+        strong_hit = any(
+            sim >= 0.9 or (has_age and sim >= 0.85 and len(nw) >= 6)
+            for nw, sim in name_hits.items()
+        )
+        if not strong_hit and len(name_hits) < 2:
             continue
 
         # [수정] 최소 통과 점수를 1.8 -> 5.0으로 상향
