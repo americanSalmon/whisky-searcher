@@ -373,6 +373,7 @@ def search_whisky_candidates(weighted_lines: list[tuple[str, float]], top_k: int
 
         score = 0.0
         matched_name_words = 0
+        max_word_sim = 0.0  # [추가] 가장 높게 일치한 단어의 유사도 기록
 
         for nw in name_words:
             best_word_sim = 0.0
@@ -385,6 +386,7 @@ def search_whisky_candidates(weighted_lines: list[tuple[str, float]], top_k: int
                         best_word_weight = w_weight
             if best_word_sim >= 0.78:
                 matched_name_words += 1
+                max_word_sim = max(max_word_sim, best_word_sim)  # [추가]
                 length_bonus = 2.0 if len(nw) >= 7 else 1.2
                 score += best_word_sim * length_bonus * best_word_weight
 
@@ -395,6 +397,8 @@ def search_whisky_candidates(weighted_lines: list[tuple[str, float]], top_k: int
             joined_pairs.add(tok_list[idx] + tok_list[idx + 1])
         for nw in name_words:
             if len(nw) >= 7 and any(difflib.SequenceMatcher(None, nw, jp).ratio() >= 0.85 for jp in joined_pairs):
+                matched_name_words += 1  # [추가] 복합어 매칭도 카운트
+                max_word_sim = max(max_word_sim, 0.95)
                 score += 3.5
 
         if name_words:
@@ -412,6 +416,7 @@ def search_whisky_candidates(weighted_lines: list[tuple[str, float]], top_k: int
                     score += sim * 0.8 * w_weight
 
         db_nums = extract_age_numbers(name_norm)
+        matched_nums = set()
         if db_nums:
             matched_nums = db_nums & ocr_nums
             if matched_nums:
@@ -421,7 +426,14 @@ def search_whisky_candidates(weighted_lines: list[tuple[str, float]], top_k: int
         elif ocr_nums:
             score -= 2.5
 
-        if score >= 1.8:
+        # [추가] 비정상 입력(일반 텍스트/이메일 등) 차단 필터
+        if matched_name_words == 0:
+            continue
+        if len(name_words) >= 2 and matched_name_words == 1 and not matched_nums and max_word_sim < 0.92:
+            continue
+
+        # [수정] 최소 통과 점수를 1.8 -> 5.0으로 상향
+        if score >= 5.0:
             scored_items.append((score, item))
 
     scored_items.sort(key=lambda x: x[0], reverse=True)
