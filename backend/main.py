@@ -448,7 +448,13 @@ def search_whisky_candidates(weighted_lines: list[tuple[str, float]], top_k: int
             sim >= 0.9 or (has_age and sim >= 0.85 and len(nw) >= 6)
             for nw, sim in name_hits.items()
         )
-        if not strong_hit and len(name_hits) < 2:
+        # 상품명의 연속 두 단어가 OCR 한 줄에 그대로 있으면 인정 (예: "Blue Label")
+        phrase_hit = any(
+            f" {w1} {w2} " in f" {normalize_text(line)} "
+            for w1, w2 in zip(name_words, name_words[1:])
+            for line, _ in sorted_lines
+        )
+        if not strong_hit and not phrase_hit and len(name_hits) < 2:
             continue
 
         # [수정] 최소 통과 점수를 1.8 -> 5.0으로 상향
